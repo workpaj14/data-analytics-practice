@@ -1,0 +1,707 @@
+---
+title: "What Drives Match Outcomes and Goal Trends in European Soccer?"
+subtitle: "Final Report: European Soccer Database (2008/2009 to 2015/2016)"
+author: "Peter Janzen"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    theme: flatly
+    df_print: paged
+---
+
+# 1. Libraries
+
+```{r libraries, message=FALSE, warning=FALSE}
+library(DBI)        # connect to the SQLite database file
+library(RSQLite)    # SQLite driver that DBI uses to read the Match and League tables
+library(tidyverse)  # dplyr (summaries, joins), tidyr (pivot_longer), ggplot2 (charts), stringr (text), purrr (map_chr)
+library(knitr)      # kable() for clean tables
+library(scales)     # percent labels on chart axes
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 4.8)
+
+# One color scheme used in EVERY chart: the same category always has the same color
+side_colors    <- c("Home" = "#2E6F9E", "Away" = "#D9822B")
+result_colors  <- c("Home win" = "#2E6F9E", "Draw" = "#8C8C8C", "Away win" = "#D9822B")
+neutral_color  <- "#5B5B5B"   # used when a chart is not about home/away/draw
+
+theme_set(theme_minimal(base_size = 12) +
+            theme(legend.position = "bottom",
+                  plot.title = element_text(face = "bold")))
+
+# helper to print p-values nicely
+fmt_p <- function(p) ifelse(p < 0.001, "< 0.001", sprintf("%.3f", p))
+```
+
+# 2. Summary
+
+*(Written last, after the analysis was finished.)*
+
+```{r summary-prep, include=FALSE, ref.label=c("load-data", "q1", "q2")}
+# The Summary appears at the top but quotes numbers from later sections.
+# This hidden chunk re-runs the data-loading and Question 1 and 2 code (the same code shown
+# later in the report) so those numbers exist when the Summary is knitted.
+```
+
+This project analyzes the European Soccer Database from Kaggle, which contains `r format(nrow(soccer), big.mark = ",")` matches from 11 European leagues between the 2008/2009 and 2015/2016 seasons. I used the match-level information (final scores, league, season, and Bet365 betting odds) to answer four questions: do home teams score more than away teams, how much does this differ between leagues, did scoring change across seasons, and do the betting odds predict results reliably. I loaded the data from the SQLite file into R, joined league names, converted dates, created new columns for goal difference, total goals, and the bookmaker's implied probabilities, and reshaped the home and away goal columns with `pivot_longer()`. I then used descriptive statistics and ggplot2 charts, confidence intervals, a one-way ANOVA, and simple linear models to compare groups and check relationships.
+
+The main finding is that home advantage is real and appears in every league. Home teams scored on average `r round(mean(soccer$goal_diff), 2)` more goals than away teams (95% confidence interval `r round(t_all$conf.int[1], 2)` to `r round(t_all$conf.int[2], 2)`), and home teams won `r round(100 * mean(soccer$result == "Home win"), 1)`% of matches compared with `r round(100 * mean(soccer$result == "Away win"), 1)`% for away teams. The size of the advantage differs by league, with `r league_ci$league_short[nrow(league_ci)]` highest and `r league_ci$league_short[1]` lowest. Average total goals per match stayed close to `r round(mean(soccer$total_goals), 2)` with no strong trend over the eight seasons. Bet365's odds were well calibrated: bookmakers expected home wins in `r round(100 * mean(odds$p_home), 1)`% of matches and they happened in `r round(100 * mean(odds$result == "Home win"), 1)`%, and the favorite matched the result `r round(100 * odds_accuracy, 1)`% of the time. The main limitations are that the data covers only eight seasons, the odds come from a single bookmaker, and I could not use the shot and corner data because it is stored as unparsed XML text.
+
+# 3. Purpose
+
+The goal of this project is to find out whether playing at home gives a measurable scoring advantage in European soccer, and how scoring and match outcomes vary across leagues, across seasons, and relative to betting odds.
+
+My Deliverable 2 proposal had one primary objective (determine whether home teams have a measurable scoring advantage and how outcomes vary across leagues) and three secondary objectives (compare goal productivity across leagues, check whether total goals changed over recent seasons, and make clear visualizations). It also mentioned looking at shots on target and corners, and at betting odds. **What changed:** the shots and corners columns turned out to be long XML text strings rather than numbers, so analyzing them would require a separate parsing step. I moved that question to future work and put the betting-odds question in its place as a main question. The specific questions I answer are:
+
+1. **Home advantage.** Do home teams score significantly more goals than away teams, and how large is the difference?
+2. **Differences between leagues.** Does the size of home advantage, and the overall level of scoring, differ across the 11 leagues?
+3. **Trends over time.** Did average total goals per match, or the size of home advantage, change across the 2008/2009 to 2015/2016 seasons?
+4. **Betting odds.** Do Bet365's odds predict match results reliably, and is there evidence that the odds are biased for or against home teams?
+
+# 4. Data
+
+The data is the **European Soccer Database** on Kaggle, created by Hugo Mathien (link in the References). It is a SQLite file with several tables. I use the `Match` table, which has one row per match, and the `League` table for league names.
+
+## Loading and preparing the data
+
+This chunk contains all of the loading and cleaning code. Section 4c explains each step in plain language.
+
+```{r load-data}
+# database.sqlite must be in the same folder as this .Rmd
+con <- dbConnect(SQLite(), "database.sqlite")
+
+# Size of the ORIGINAL Match table, before selecting columns
+orig_rows <- dbGetQuery(con, "SELECT COUNT(*) AS n FROM Match")$n
+orig_cols <- nrow(dbGetQuery(con, "PRAGMA table_info(Match)"))
+
+# Select only the columns I need (the XML text columns are left out on purpose)
+soccer <- dbGetQuery(con, "
+  SELECT id, country_id, league_id, season, date,
+         home_team_api_id, away_team_api_id,
+         home_team_goal, away_team_goal,
+         B365H, B365D, B365A
+  FROM Match
+")
+
+leagues <- dbGetQuery(con, "SELECT id AS league_id, name AS league_name FROM League")
+dbDisconnect(con)
+
+# Join league names, convert dates, and create new columns
+soccer <- soccer %>%
+  left_join(leagues, by = "league_id") %>%
+  mutate(
+    date = as.Date(date),
+    season_start = as.integer(substr(season, 1, 4)),
+    league_short = str_replace(league_name, "^(\\w+) (.*)$", "\\2 (\\1)"),
+    goal_diff = home_team_goal - away_team_goal,
+    total_goals = home_team_goal + away_team_goal,
+    result = case_when(
+      goal_diff > 0 ~ "Home win",
+      goal_diff < 0 ~ "Away win",
+      TRUE ~ "Draw"
+    )
+  )
+
+# Betting-odds subset: keep matches with all three odds, then compute implied probabilities
+odds <- soccer %>%
+  filter(!is.na(B365H), !is.na(B365D), !is.na(B365A)) %>%
+  mutate(
+    raw_h = 1 / B365H, raw_d = 1 / B365D, raw_a = 1 / B365A,
+    total = raw_h + raw_d + raw_a,
+    p_home = raw_h / total,
+    p_draw = raw_d / total,
+    p_away = raw_a / total,
+    predicted = case_when(
+      p_home >= p_draw & p_home >= p_away ~ "Home win",
+      p_away >= p_draw & p_away >= p_home ~ "Away win",
+      TRUE ~ "Draw"
+    )
+  ) %>%
+  select(-raw_h, -raw_d, -raw_a, -total)
+
+odds_accuracy <- mean(odds$predicted == odds$result)
+
+# Overall size of the data
+dims <- tibble(
+  Dataset = c("Original Match table",
+              "Working data frame (all matches)",
+              "Odds subset (matches with all three Bet365 odds)"),
+  Rows = c(orig_rows, nrow(soccer), nrow(odds)),
+  Columns = c(orig_cols, ncol(soccer), ncol(odds))
+)
+kable(dims, format.args = list(big.mark = ","))
+```
+
+The original `Match` table has `r format(orig_rows, big.mark = ",")` rows and `r orig_cols` columns. My working data frame keeps every match but only `r ncol(soccer)` columns, and the odds subset has `r format(nrow(odds), big.mark = ",")` rows.
+
+## 4a. Data dictionary
+
+"Type" is the statistical type (numerical or categorical). "R type" is the class R actually assigned to the column, which the code looks up from the data itself. Some columns are stored as numbers but are really labels (such as ID codes), so I classify them as categorical.
+
+```{r dictionary}
+dictionary <- tribble(
+  ~Variable,           ~Description,                                                               ~Type,                       ~Units,
+  "id",                "Unique row number for each match (identifier only)",                       "Categorical (identifier)",  "None (ID)",
+  "country_id",        "Code for the country the match was played in",                             "Categorical",               "None (code)",
+  "league_id",         "Code for the league (matches the League table)",                           "Categorical",               "None (code)",
+  "league_name",       "Original league name from the League table (country first)",              "Categorical",               "None",
+  "league_short",      "Created: shortened league label with the country in parentheses",          "Categorical",               "None",
+  "season",            "Season the match belongs to, e.g. 2008/2009",                              "Categorical (ordered)",     "Season (start/end year)",
+  "season_start",      "Created: first year of the season, e.g. 2008",                             "Numerical (discrete)",      "Calendar year",
+  "date",              "Date of the match, converted from text to a Date",                         "Date / time",               "Calendar date (YYYY-MM-DD)",
+  "home_team_api_id",  "ID code of the home team",                                                 "Categorical",               "None (code)",
+  "away_team_api_id",  "ID code of the away team",                                                 "Categorical",               "None (code)",
+  "home_team_goal",    "Goals scored by the home team",                                            "Numerical (discrete)",      "Goals",
+  "away_team_goal",    "Goals scored by the away team",                                            "Numerical (discrete)",      "Goals",
+  "B365H",             "Bet365 decimal odds for a home win",                                       "Numerical (continuous)",    "Decimal odds (payout per 1 staked)",
+  "B365D",             "Bet365 decimal odds for a draw",                                           "Numerical (continuous)",    "Decimal odds (payout per 1 staked)",
+  "B365A",             "Bet365 decimal odds for an away win",                                      "Numerical (continuous)",    "Decimal odds (payout per 1 staked)",
+  "goal_diff",         "Created: home_team_goal minus away_team_goal",                             "Numerical (discrete)",      "Goals",
+  "total_goals",       "Created: home_team_goal plus away_team_goal",                              "Numerical (discrete)",      "Goals",
+  "result",            "Created: Home win, Away win, or Draw",                                     "Categorical",               "None",
+  "p_home",            "Created: bookmaker's implied probability of a home win",                   "Numerical (continuous)",    "Probability (0 to 1)",
+  "p_draw",            "Created: bookmaker's implied probability of a draw",                       "Numerical (continuous)",    "Probability (0 to 1)",
+  "p_away",            "Created: bookmaker's implied probability of an away win",                  "Numerical (continuous)",    "Probability (0 to 1)",
+  "predicted",         "Created: outcome with the highest implied probability (the favorite)",     "Categorical",               "None"
+)
+
+dictionary <- dictionary %>%
+  mutate(`R type` = map_chr(Variable, ~ class(odds[[.x]])[1])) %>%
+  select(Variable, Description, Type, `R type`, Units)
+
+kable(dictionary)
+```
+
+The `p_` columns and `predicted` exist only in the odds subset. The database also contains many columns I did not use, including `shoton`, `foulcommit`, `corner`, and player and betting columns from other bookmakers. The event columns such as `shoton` and `corner` are long XML text strings.
+
+## 4b. Missing, NA, and null values
+
+```{r missing}
+missing_table <- tibble(
+  variable = names(soccer),
+  n_missing = colSums(is.na(soccer)),
+  percent_missing = round(100 * colSums(is.na(soccer)) / nrow(soccer), 2)
+) %>%
+  arrange(desc(n_missing))
+kable(missing_table)
+```
+
+Only the three Bet365 odds columns have missing values (`r format(sum(is.na(soccer$B365H)), big.mark = ",")` missing for `B365H`, about `r round(100 * mean(is.na(soccer$B365H)), 1)`% of matches). The goals, league, season, date, and team columns are complete. To see whether the missing odds are concentrated somewhere, I counted them by league:
+
+```{r missing-by-league}
+missing_by_league <- soccer %>%
+  group_by(league_short) %>%
+  summarize(matches = n(),
+            missing_odds = sum(is.na(B365H) | is.na(B365D) | is.na(B365A)),
+            percent_missing = round(100 * missing_odds / matches, 1),
+            .groups = "drop") %>%
+  arrange(desc(percent_missing))
+kable(missing_by_league)
+```
+
+**What I did about them.** I did not replace (impute) any odds values, because inventing odds would make the betting analysis misleading. Instead, I kept every match in the goal-based analyses (which do not need odds) and removed only the `r format(nrow(soccer) - nrow(odds), big.mark = ",")` matches with missing odds from the betting analysis. The table above shows that the missing odds are not spread evenly: `r missing_by_league$league_short[1]` has the highest share missing (`r missing_by_league$percent_missing[1]`%). That means the betting results may represent some leagues better than others, which I note as a limitation.
+
+## 4c. Reshaping and cleaning
+
+**Was the data tidy?** In a tidy data set, each variable is a column, each observation is a row, and each value is a cell. At the level of one match per row, the data was mostly tidy: each row is one match, and each column is one measurement. But for comparing home and away scoring, the data was not in the right shape, because "goals" was split across two columns (`home_team_goal` and `away_team_goal`), so the side (home or away) was stored in the column names rather than in a column of its own. To fix that, I used `pivot_longer()`.
+
+**What `pivot_longer()` does.** It takes several columns and stacks them into two new columns: one that holds the old column names, and one that holds the values. Here, the two goal columns become a `side` column (Home or Away) and a `goals` column, so each match appears in two rows.
+
+```{r pivot}
+wide_before <- soccer %>%
+  select(id, league_short, season, home_team_goal, away_team_goal)
+
+goals_long <- wide_before %>%
+  pivot_longer(cols = c(home_team_goal, away_team_goal),
+               names_to = "side", values_to = "goals") %>%
+  mutate(side = if_else(side == "home_team_goal", "Home", "Away"))
+
+kable(head(wide_before, 6), caption = "Before: wide format (first 6 rows)")
+kable(head(goals_long, 6), caption = "After: long format (first 6 rows)")
+kable(tibble(Dataset = c("Wide (before)", "Long (after)"),
+             Rows = c(nrow(wide_before), nrow(goals_long)),
+             Columns = c(ncol(wide_before), ncol(goals_long))),
+      format.args = list(big.mark = ","))
+```
+
+The new data frame, `goals_long`, has `r format(nrow(goals_long), big.mark = ",")` rows, which is exactly twice the number of matches, and `r ncol(goals_long)` columns. With goals in one column and the side in another, I can group by `side` and plot home and away scoring in the same chart with a single `fill = side` setting.
+
+**Other cleaning steps.**
+
+- **Selecting columns** with SQL (`SELECT ...`): I kept 12 of the original `r orig_cols` columns, mainly to avoid loading large XML text columns I did not need.
+- **Joining** (`left_join()`): I added league names from the `League` table by matching `league_id`.
+- **Converting types:** `date` was stored as text, so I converted it with `as.Date()`.
+- **Creating columns with `mutate()`:** `goal_diff`, `total_goals`, `result` (using `case_when()`), `season_start` (the first four characters of `season`), and `league_short`.
+- **Renaming for readability:** the original league names put the country first (like "Spain LIGA BBVA") and were crowded in charts. `league_short` moves the country to the end, for example "LIGA BBVA (Spain)". This also keeps the two leagues called "Premier League" apart.
+- **Filtering:** for the betting analysis, I kept only matches with all three odds values, then converted decimal odds into implied probabilities (1 divided by the odds, then rescaled so the three probabilities add up to 1, which removes the bookmaker's built-in margin).
+- **Checks for problems:**
+
+```{r checks}
+checks <- tibble(
+  Check = c("Duplicate match ids",
+            "Matches with a negative goal count",
+            "Matches with odds below 1.0 (impossible for decimal odds)",
+            "Matches with a missing date after conversion",
+            "Rows removed from the main data"),
+  Result = c(sum(duplicated(soccer$id)),
+             sum(soccer$home_team_goal < 0 | soccer$away_team_goal < 0),
+             sum(soccer$B365H < 1 | soccer$B365D < 1 | soccer$B365A < 1, na.rm = TRUE),
+             sum(is.na(soccer$date)),
+             orig_rows - nrow(soccer))
+)
+kable(checks)
+```
+
+Any value above zero in this table would need a closer look. No observations were removed from the main data.
+
+# 5. Exploratory Data Analysis
+
+All charts use the same colors throughout: **blue = home**, **orange = away**, **grey = draw**. Charts that are not about those categories use a neutral dark grey, and the four-league trend chart gives each league its own color.
+
+## 5a. Distributions (histograms and bar charts)
+
+### Summary statistics for numerical variables
+
+```{r numeric-summary}
+num_summary <- soccer %>%
+  select(home_team_goal, away_team_goal, total_goals, goal_diff,
+         B365H, B365D, B365A) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "value") %>%
+  group_by(variable) %>%
+  summarize(n_missing = sum(is.na(value)),
+            mean = mean(value, na.rm = TRUE),
+            median = median(value, na.rm = TRUE),
+            sd = sd(value, na.rm = TRUE),
+            min = min(value, na.rm = TRUE),
+            max = max(value, na.rm = TRUE))
+kable(num_summary, digits = 2)
+```
+
+This table gives the center and spread of each numerical feature. Home teams average `r round(mean(soccer$home_team_goal), 2)` goals per match and away teams average `r round(mean(soccer$away_team_goal), 2)`, so a typical match has about `r round(mean(soccer$total_goals), 2)` goals. The odds columns have a much bigger spread than the goal columns, since heavy underdogs can have very long odds, and they are the only numerical columns with missing values.
+
+### Figure 1: Goals scored by home and away teams
+
+```{r fig1}
+ggplot(goals_long, aes(x = goals, fill = side)) +
+  geom_bar(position = "dodge") +
+  scale_fill_manual(values = side_colors, breaks = c("Home", "Away")) +
+  labs(title = "Distribution of Goals Scored per Team per Match",
+       x = "Goals scored (goals)", y = "Number of team-performances (count)", fill = "Team")
+```
+
+This chart counts how many times a team scored 0, 1, 2, and so on, using the long data frame (`goals` and `side`). Both distributions peak at low values and have a long right tail, so high scores are rare. The orange (away) bars are taller at 0 goals, and the blue (home) bars are taller at 2 and 3 goals, which is the first visual hint of home advantage. A next step is to test whether this shift is larger than chance, which I do in Section 6.
+
+### Figure 2: Goal difference
+
+```{r fig2}
+ggplot(soccer, aes(x = goal_diff)) +
+  geom_bar(fill = neutral_color) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  labs(title = "Goal Difference per Match (Home minus Away)",
+       subtitle = "Dashed line = draw; right of the line = home team won",
+       x = "Goal difference (goals)", y = "Number of matches (count)")
+```
+
+This chart uses `goal_diff`. If neither side had an advantage, the bars would be roughly symmetric around the dashed line at zero. The mass sits slightly to the right of zero, meaning home teams more often win by one or more goals than lose by one or more. The average goal difference is `r round(mean(soccer$goal_diff), 2)`. Very large margins in either direction are rare, so the average is not driven by a few blowouts, though I would check for outliers by league.
+
+### Figure 3: Total goals per match
+
+```{r fig3}
+ggplot(soccer, aes(x = total_goals)) +
+  geom_bar(fill = neutral_color) +
+  labs(title = "Total Goals per Match (Home plus Away)",
+       x = "Total goals (goals)", y = "Number of matches (count)")
+```
+
+This uses `total_goals`. The distribution is right-skewed, and most matches have a small total, which fits the idea that soccer is low scoring. The average is `r round(mean(soccer$total_goals), 2)` goals, and matches with six or more goals are uncommon. Since this combines all leagues, I check league differences in Section 5d.
+
+### Figure 4: Bookmaker's home-win probability
+
+```{r fig4}
+ggplot(odds, aes(x = p_home)) +
+  geom_histogram(binwidth = 0.025, fill = side_colors["Home"], color = "white") +
+  geom_vline(xintercept = median(odds$p_home), linetype = "dashed") +
+  scale_x_continuous(labels = percent, limits = c(0, 1)) +
+  labs(title = "How Likely Did Bookmakers Think a Home Win Was?",
+       subtitle = "Dashed line = median",
+       x = "Implied probability of a home win (percent)", y = "Number of matches (count)")
+```
+
+This histogram uses `p_home` from the odds subset. The probabilities cover a wide range, with a median of about `r round(100 * median(odds$p_home), 1)`%, so the bookmaker sees many matches as fairly uncertain and some as lopsided. This is encouraging for the betting analysis, because if every match had a similar probability there would be nothing for the odds to predict. I would check whether the shape differs by league.
+
+## 5b. Frequency tables for categorical variables
+
+```{r result-table}
+result_table <- soccer %>%
+  count(result) %>%
+  mutate(percent = round(100 * n / sum(n), 1)) %>%
+  arrange(desc(n))
+kable(result_table, col.names = c("Result", "Matches", "Percent"),
+      format.args = list(big.mark = ","))
+```
+
+This table counts each match result across all leagues. Home wins are the most common outcome (`r result_table$percent[result_table$result == "Home win"]`%), followed by away wins and then draws, which already supports the home advantage idea.
+
+```{r league-table}
+league_table <- soccer %>%
+  count(league_short) %>%
+  mutate(percent = round(100 * n / sum(n), 1)) %>%
+  arrange(desc(n))
+kable(league_table, col.names = c("League", "Matches", "Percent"),
+      format.args = list(big.mark = ","))
+```
+
+This table shows how many matches each league contributes. Leagues are not the same size, so any average across all matches is weighted toward the biggest leagues, and I compare leagues separately whenever it matters.
+
+```{r season-table}
+season_table <- soccer %>%
+  count(season) %>%
+  mutate(percent = round(100 * n / sum(n), 1))
+kable(season_table, col.names = c("Season", "Matches", "Percent"),
+      format.args = list(big.mark = ","))
+```
+
+This table checks that the seasons are similar in size. If one season had far fewer matches, season comparisons would be less reliable, so I look here to make sure none is unusually small.
+
+## 5c. Comparative box plot
+
+### Figure 5: Bookmaker's home-win probability by actual result
+
+```{r fig5}
+ggplot(odds, aes(x = factor(result, levels = c("Home win", "Draw", "Away win")),
+                 y = p_home, fill = result)) +
+  geom_boxplot(show.legend = FALSE) +
+  scale_fill_manual(values = result_colors) +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Pre-Match Home-Win Probability, by What Actually Happened",
+       x = "Actual match result", y = "Implied probability of a home win (percent)")
+```
+
+This box plot compares `p_home` across the three values of `result`. If the odds carry real information, matches that ended in a home win should have higher pre-match home-win probabilities than matches that ended in an away win. The median for home wins (about `r round(100 * median(odds$p_home[odds$result == "Home win"]), 0)`%) is above the median for away wins (about `r round(100 * median(odds$p_home[odds$result == "Away win"]), 0)`%), which suggests the odds are informative, but the boxes overlap a lot, so the odds are far from a sure thing. The legend is left off because the x-axis already labels each box.
+
+## 5d. Summary tables, scatter plot, and charts over time
+
+### Summary table by league
+
+```{r league-stats}
+league_stats <- soccer %>%
+  group_by(league_short) %>%
+  summarize(matches = n(),
+            mean_home_goals = mean(home_team_goal),
+            mean_away_goals = mean(away_team_goal),
+            mean_total_goals = mean(total_goals),
+            median_total_goals = median(total_goals),
+            mean_goal_diff = mean(goal_diff),
+            home_win_pct = 100 * mean(result == "Home win"),
+            .groups = "drop") %>%
+  arrange(desc(mean_goal_diff))
+kable(league_stats, digits = 2)
+```
+
+This table compares the leagues using means and medians. The mean goal difference is positive for all leagues, from `r round(min(league_stats$mean_goal_diff), 2)` to `r round(max(league_stats$mean_goal_diff), 2)`, and the leagues also differ in overall scoring (mean total goals from `r round(min(league_stats$mean_total_goals), 2)` to `r round(max(league_stats$mean_total_goals), 2)`). Several leagues in the middle of the ranking are very close, so I do not read much into their exact order. Section 6 tests this properly.
+
+### Figure 6: Goals scored by home and away teams in each league
+
+```{r fig6}
+side_summary <- goals_long %>%
+  group_by(league_short, side) %>%
+  summarize(avg_goals = mean(goals), .groups = "drop")
+
+ggplot(side_summary, aes(x = reorder(league_short, avg_goals), y = avg_goals, fill = side)) +
+  geom_col(position = "dodge") +
+  coord_flip() +
+  scale_fill_manual(values = side_colors, breaks = c("Home", "Away")) +
+  labs(title = "Average Goals per Match: Home vs. Away Teams",
+       subtitle = "11 European leagues, 2008/2009 to 2015/2016",
+       x = NULL, y = "Average goals per match (goals)", fill = "Team")
+```
+
+This chart uses `goals` and `side` from the long data frame, grouped by league. In every league the blue (home) bar is longer than the orange (away) bar, so home teams out-score away teams everywhere. The gap between the two bars looks bigger in some leagues than others, and the leagues also differ in total scoring. Possible reasons include playing style, team quality, and league size, which this data cannot separate.
+
+### Figure 7: Share of each result by league
+
+```{r fig7}
+result_share <- soccer %>%
+  count(league_short, result) %>%
+  group_by(league_short) %>%
+  mutate(share = n / sum(n)) %>%
+  ungroup()
+
+order_levels <- result_share %>%
+  filter(result == "Home win") %>%
+  arrange(share) %>%
+  pull(league_short)
+
+result_share <- result_share %>%
+  mutate(league_short = factor(league_short, levels = order_levels),
+         result = factor(result, levels = c("Away win", "Draw", "Home win")))
+
+ggplot(result_share, aes(x = league_short, y = share, fill = result)) +
+  geom_col() +
+  coord_flip() +
+  scale_y_continuous(labels = percent) +
+  scale_fill_manual(values = result_colors, breaks = c("Home win", "Draw", "Away win")) +
+  labs(title = "Share of Home Wins, Draws, and Away Wins by League",
+       x = NULL, y = "Share of matches (percent)", fill = "Result")
+```
+
+This stacked bar chart uses `result` and `league_short`. Home wins make up the largest piece of every bar, ranging from about `r round(100 * min(result_share$share[result_share$result == "Home win"]), 1)`% (`r order_levels[1]`) to about `r round(100 * max(result_share$share[result_share$result == "Home win"]), 1)`% (`r tail(order_levels, 1)`). The draw share looks fairly similar across leagues, so most of the difference is a trade-off between home wins and away wins. A next step is to see whether this is stable across seasons.
+
+### Figure 8: Relationship between the odds and the goal difference
+
+```{r fig8}
+ggplot(odds, aes(x = p_home, y = goal_diff)) +
+  geom_jitter(width = 0, height = 0.25, alpha = 0.08, color = side_colors["Home"]) +
+  geom_smooth(method = "lm", color = "black", se = TRUE) +
+  scale_x_continuous(labels = percent) +
+  labs(title = "Bookmaker's Home-Win Probability vs. Actual Goal Difference",
+       subtitle = "Each dot is one match; line is a straight-line fit",
+       x = "Implied probability of a home win (percent)",
+       y = "Goal difference, home minus away (goals)")
+```
+
+This scatter plot compares two numerical variables, `p_home` and `goal_diff`. I added vertical jitter and transparency because goal difference is a whole number and many dots overlap. The line slopes upward (correlation about `r round(cor(odds$p_home, odds$goal_diff), 2)`), so matches where the home team was expected to win tended to end with a bigger home goal difference. The cloud of dots is very wide, which shows how much luck is involved in single matches.
+
+### Figure 9: Average total goals per match by season
+
+```{r fig9}
+season_summary <- soccer %>%
+  group_by(season) %>%
+  summarize(matches = n(),
+            avg_total_goals = mean(total_goals),
+            avg_goal_diff = mean(goal_diff),
+            .groups = "drop")
+
+ggplot(season_summary, aes(x = season, y = avg_total_goals, group = 1)) +
+  geom_line(color = neutral_color, linewidth = 1) +
+  geom_point(color = neutral_color, size = 3) +
+  coord_cartesian(ylim = c(0, 3.5)) +
+  labs(title = "Average Total Goals per Match by Season",
+       subtitle = "All 11 leagues combined; y-axis starts at 0 to show the true scale",
+       x = "Season", y = "Average total goals per match (goals)") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+This line chart uses `season` and `total_goals`, averaged over all leagues. The line moves up and down only a little from season to season, staying between about `r round(min(season_summary$avg_total_goals), 2)` and `r round(max(season_summary$avg_total_goals), 2)` goals, and I started the y-axis at 0 so that small wiggles do not look like big changes. I do not see a steady rise or fall. I test this properly with a simple linear model in Section 6.
+
+### Figure 10: Home advantage over time in four major leagues
+
+```{r fig10}
+league_season <- soccer %>%
+  filter(str_detect(league_name, "^(England|Spain|Italy|Germany)")) %>%
+  group_by(league_short, season) %>%
+  summarize(avg_goal_diff = mean(goal_diff), .groups = "drop")
+
+main_names <- sort(unique(league_season$league_short))
+league_colors <- setNames(c("#7B3F98", "#C8102E", "#1B9E77", "#E6AB02")[seq_along(main_names)],
+                          main_names)
+
+ggplot(league_season, aes(x = season, y = avg_goal_diff,
+                          group = league_short, color = league_short)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_color_manual(values = league_colors) +
+  labs(title = "Average Home Goal Advantage by Season",
+       subtitle = "Four major leagues; dashed line = no home advantage",
+       x = "Season", y = "Average goal difference, home minus away (goals)", color = "League") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+This chart shows `goal_diff` averaged within each league and season, with a third variable (league) shown by color. All four lines stay above zero in every season, ranging from about `r round(min(league_season$avg_goal_diff), 2)` to `r round(max(league_season$avg_goal_diff), 2)`, so home advantage did not disappear in these leagues. The lines move up and down without a shared direction. Each point is an average of only a few hundred matches, so part of the zigzag is probably random variation.
+
+## 5e. Correlations
+
+```{r correlation}
+cor_data <- odds %>%
+  select(home_team_goal, away_team_goal, total_goals, goal_diff, p_home, p_draw, p_away)
+cor_matrix <- cor(cor_data)
+cor_long <- as.data.frame(as.table(cor_matrix))
+names(cor_long) <- c("var1", "var2", "correlation")
+
+ggplot(cor_long, aes(x = var1, y = var2, fill = correlation)) +
+  geom_tile() +
+  geom_text(aes(label = round(correlation, 2)), size = 3) +
+  scale_fill_gradient2(low = "#D9822B", mid = "white", high = "#2E6F9E",
+                       midpoint = 0, limits = c(-1, 1), name = "Correlation") +
+  labs(title = "Correlation Between Numerical Features (Odds Subset)", x = NULL, y = NULL) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+This heatmap shows which numerical features move together, where values near 1 or -1 mean a strong relationship and values near 0 mean little relationship. Some strong values are built in by how I made the columns: `total_goals` and `goal_diff` come from the two goal columns, and the three implied probabilities add up to 1. The more interesting link is between `p_home` and `goal_diff`, which I analyze in Section 6.
+
+# 6. Results
+
+## 6a. Methods
+
+I used five simple methods, each tied to one of my questions:
+
+- **Group summaries** with `group_by()` and `summarize()` to compare average goals, goal difference, and result shares across leagues and seasons.
+- **Confidence intervals** for the mean goal difference (overall and by league), calculated from the sample mean, standard deviation, and number of matches using the t distribution.
+- **A one-way ANOVA** (`aov()`) to test whether average goal difference differs between leagues by more than chance.
+- **Simple linear models** (`lm()`) to measure the trend in scoring over seasons, and the relationship between the odds and the goal difference.
+- **Calibration and accuracy checks** that compare the bookmaker's predicted probabilities with actual results, including a one-sample proportion test (`prop.test()`).
+
+## 6b. Why these methods
+
+My questions are about averages and differences between groups, and about whether patterns are bigger than random chance, so group summaries and confidence intervals are a direct match. A confidence interval gives both the size of an effect and how uncertain it is, which is more informative than a yes/no answer. ANOVA is the standard first tool when comparing the means of more than two groups. Linear models are simple, easy to interpret, and well suited to checking a trend over time. These methods fit the data because there are thousands of matches, the outcomes are numerical goal counts, and I wanted an exploratory first analysis rather than a complex prediction model. They also have limits, which I describe in the Conclusions: goal counts are not perfectly normally distributed, and matches are not fully independent because the same teams appear many times.
+
+## 6c. Findings
+
+### Question 1: Do home teams score more than away teams?
+
+```{r q1}
+t_all <- t.test(soccer$goal_diff)
+q1_table <- tibble(
+  Measure = c("Average goals, home teams", "Average goals, away teams",
+              "Mean goal difference (home minus away)",
+              "95% CI lower bound", "95% CI upper bound",
+              "Home win rate", "Away win rate", "Draw rate"),
+  Value = c(mean(soccer$home_team_goal), mean(soccer$away_team_goal),
+            mean(soccer$goal_diff),
+            t_all$conf.int[1], t_all$conf.int[2],
+            mean(soccer$result == "Home win"), mean(soccer$result == "Away win"),
+            mean(soccer$result == "Draw"))
+)
+kable(q1_table, digits = 3)
+```
+
+**Answer: yes.** Home teams scored `r round(mean(soccer$home_team_goal), 2)` goals per match on average versus `r round(mean(soccer$away_team_goal), 2)` for away teams, a mean difference of `r round(mean(soccer$goal_diff), 2)` goals. The 95% confidence interval runs from `r round(t_all$conf.int[1], 2)` to `r round(t_all$conf.int[2], 2)`, which does not include zero (p-value `r fmt_p(t_all$p.value)`). Home teams won `r round(100 * mean(soccer$result == "Home win"), 1)`% of matches and away teams won `r round(100 * mean(soccer$result == "Away win"), 1)`%.
+
+### Question 2: Does home advantage and scoring differ across leagues?
+
+```{r q2}
+league_ci <- soccer %>%
+  group_by(league_short) %>%
+  summarize(matches = n(),
+            mean_diff = mean(goal_diff),
+            se = sd(goal_diff) / sqrt(matches),
+            lower = mean_diff - qt(0.975, matches - 1) * se,
+            upper = mean_diff + qt(0.975, matches - 1) * se,
+            .groups = "drop") %>%
+  arrange(mean_diff)
+
+kable(league_ci %>% arrange(desc(mean_diff)) %>% select(-se), digits = 3,
+      col.names = c("League", "Matches", "Mean goal diff", "95% CI lower", "95% CI upper"))
+
+aov_fit <- aov(goal_diff ~ league_short, data = soccer)
+aov_p <- summary(aov_fit)[[1]][["Pr(>F)"]][1]
+
+ggplot(league_ci, aes(x = reorder(league_short, mean_diff), y = mean_diff,
+                      ymin = lower, ymax = upper)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_pointrange(color = side_colors["Home"]) +
+  coord_flip() +
+  labs(title = "Home Advantage by League with 95% Confidence Intervals",
+       subtitle = "Dashed line = no home advantage",
+       x = NULL, y = "Mean goal difference, home minus away (goals)")
+```
+
+**Answer: the advantage is positive everywhere, but its size varies.** The mean goal difference ranges from `r round(league_ci$mean_diff[1], 2)` in `r league_ci$league_short[1]` to `r round(league_ci$mean_diff[nrow(league_ci)], 2)` in `r league_ci$league_short[nrow(league_ci)]`. In `r sum(league_ci$lower > 0)` of the `r nrow(league_ci)` leagues, the 95% interval excludes zero. The one-way ANOVA gives a p-value of `r fmt_p(aov_p)`, which is `r ifelse(aov_p < 0.05, "evidence that the leagues really do differ in home advantage by more than chance alone would explain", "not strong evidence that the leagues differ by more than chance")`. Leagues whose intervals overlap a lot (for example, many of the middle leagues) cannot be confidently ranked against each other. Scoring levels also differ, with mean total goals ranging from `r round(min(league_stats$mean_total_goals), 2)` to `r round(max(league_stats$mean_total_goals), 2)` per match (see the league table in Section 5d).
+
+### Question 3: Did scoring or home advantage change over the seasons?
+
+```{r q3}
+get_trend <- function(fit, label) {
+  est <- coef(summary(fit))["season_start", ]
+  ci <- confint(fit)["season_start", ]
+  tibble(Outcome = label,
+         `Change per season` = est["Estimate"],
+         `95% CI lower` = ci[1], `95% CI upper` = ci[2],
+         `p-value` = est["Pr(>|t|)"])
+}
+
+lm_total <- lm(total_goals ~ season_start, data = soccer)
+lm_diff  <- lm(goal_diff ~ season_start, data = soccer)
+
+trend_table <- bind_rows(
+  get_trend(lm_total, "Total goals per match"),
+  get_trend(lm_diff,  "Goal difference (home minus away)")
+)
+kable(trend_table, digits = 4)
+```
+
+**Answer: no strong trend.** Each season, average total goals changed by about `r round(trend_table$"Change per season"[1], 3)` goals per match (95% CI `r round(trend_table$"95% CI lower"[1], 3)` to `r round(trend_table$"95% CI upper"[1], 3)`, p-value `r fmt_p(trend_table$"p-value"[1])`), which is `r ifelse(trend_table$"p-value"[1] < 0.05, "statistically detectable but small in practical terms", "not distinguishable from no change")`. For home advantage, the average goal difference changed by about `r round(trend_table$"Change per season"[2], 3)` goals per season (p-value `r fmt_p(trend_table$"p-value"[2])`), which is `r ifelse(trend_table$"p-value"[2] < 0.05, "statistically detectable but small in practical terms", "not distinguishable from no change")`. Figures 9 and 10 show the same picture: small year-to-year ups and downs around a steady level.
+
+### Question 4: Do the betting odds predict results, and are they biased?
+
+```{r q4}
+n_odds <- nrow(odds)
+actual_home_rate <- mean(odds$result == "Home win")
+expected_home_rate <- mean(odds$p_home)
+baseline_acc <- actual_home_rate   # accuracy if you always picked the home team
+
+pt <- prop.test(sum(odds$result == "Home win"), n_odds, p = expected_home_rate)
+lm_odds <- lm(goal_diff ~ p_home, data = odds)
+lm_odds_slope <- coef(summary(lm_odds))["p_home", "Estimate"]
+lm_odds_r2 <- summary(lm_odds)$r.squared
+
+q4_table <- tibble(
+  Measure = c("Matches with odds",
+              "Bookmaker's expected home-win rate",
+              "Actual home-win rate",
+              "Favorite matched the result",
+              "Accuracy of always picking the home team"),
+  Value = c(n_odds, expected_home_rate, actual_home_rate, odds_accuracy, baseline_acc)
+)
+kable(q4_table, digits = 3, format.args = list(big.mark = ","))
+
+# predicted vs actual
+kable(odds %>% count(predicted, result) %>%
+        pivot_wider(names_from = result, values_from = n, values_fill = 0),
+      caption = "Bookmaker's favorite (rows) vs. actual result (columns)")
+
+calibration <- odds %>%
+  mutate(bin = cut(p_home, breaks = seq(0, 1, by = 0.1))) %>%
+  group_by(bin) %>%
+  summarize(matches = n(),
+            avg_predicted = mean(p_home),
+            actual_home_win = mean(result == "Home win"),
+            .groups = "drop")
+
+ggplot(calibration, aes(x = avg_predicted, y = actual_home_win)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  geom_line(color = side_colors["Home"]) +
+  geom_point(aes(size = matches), color = side_colors["Home"]) +
+  scale_x_continuous(labels = percent, limits = c(0, 1)) +
+  scale_y_continuous(labels = percent, limits = c(0, 1)) +
+  labs(title = "Bookmaker's Home-Win Probability vs. Actual Home-Win Rate",
+       subtitle = "Dashed line = a perfect match between odds and reality",
+       x = "Implied probability of a home win (percent)",
+       y = "Actual share of matches won by the home team (percent)",
+       size = "Matches in group")
+```
+
+**Answer: yes, the odds are informative and close to unbiased, though single matches stay unpredictable.** The favorite matched the actual result in `r round(100 * odds_accuracy, 1)`% of matches, compared with `r round(100 * baseline_acc, 1)`% for always picking the home team, so the odds add information beyond home advantage alone. The calibration chart's points follow the dashed line, and bookmakers expected home wins in `r round(100 * expected_home_rate, 1)`% of matches while they actually happened in `r round(100 * actual_home_rate, 1)`%. The one-sample proportion test gives a p-value of `r fmt_p(pt$p.value)`, which is `r ifelse(pt$p.value < 0.05, "a statistically detectable but small gap in home-win rates, so I cannot rule out a slight bias in the lines, but it is small in practical terms", "no clear evidence of bias in the lines overall")`. The linear model says each 10 percentage-point increase in implied home-win probability goes with about `r round(0.1 * lm_odds_slope, 2)` more goals of home advantage, but the model explains only about `r round(100 * lm_odds_r2, 1)`% of the variation in goal difference, which again shows how much luck is involved. The favorite is almost never "Draw," as the table above shows, because a draw is rarely the single most likely result, so the accuracy number mostly reflects home and away calls.
+
+# 7. Conclusions
+
+**Summary of findings.** Home teams scored more than away teams in every league, by about `r round(mean(soccer$goal_diff), 2)` goals per match on average, and they won more matches than they lost. The size of the advantage varies by league. Average scoring per match was stable across the eight seasons, with no strong trend. Bet365's odds were close to calibrated and beat a simple "always pick the home team" rule, but individual match results remained very uncertain.
+
+**Limitations.**
+
+- **Short time span and single data source.** The data covers eight seasons of 11 leagues. Results might not hold for later seasons.
+- **One bookmaker, and missing odds.** All odds are from Bet365, and some matches have no odds, with the amount missing varying by league. Conclusions about "the betting market" are limited.
+- **No shot or corner analysis.** Those columns are stored as unparsed XML text, so I could not study how match events relate to goals, which was part of my original plan.
+- **Statistical assumptions.** Goal counts are not normally distributed, and the same teams appear in many matches, so matches are not perfectly independent. My intervals and p-values are approximate and meant for exploration.
+- **Descriptive, not causal.** I can show that home teams score more, but not why. The data has no information on crowds, travel, refereeing, or team quality, which could all matter.
+- **Team strength is not controlled for.** Leagues have different mixes of strong and weak teams, which could affect league comparisons.
+
+**Future work.** I would (1) parse the XML columns to study shots on target, corners, and fouls against goals, (2) join the team tables so I can control for team strength, for example with a model that includes home and away team, (3) check whether home advantage differs for strong and weak teams, (4) compare odds from several bookmakers, and (5) extend the season-by-season analysis to all 11 leagues with a statistical test for each.
+
+# 8. References
+
+- Mathien, H. *European Soccer Database*. Kaggle. https://www.kaggle.com/datasets/hugomathien/soccer
+- Freeman, M., & Ross, J. (2018). Programming skills for data science: Start writing code to wrangle, analyze, and visualize data with R. Addison-Wesley (Pearson).
+- Wickham, H., et al. *tidyverse* package documentation. https://www.tidyverse.org/
+- *DBI* package documentation. https://dbi.r-dbi.org/
+- *RSQLite* package documentation. https://rsqlite.r-dbi.org/
+- Xie, Y. *knitr* package documentation. https://yihui.org/knitr/
+- Wickham, H., and Seidel, D. *scales* package documentation. https://scales.r-lib.org/
+- Xie, Y., Allaire, J. J., and Grolemund, G. *R Markdown: The Definitive Guide*. https://bookdown.org/yihui/rmarkdown/
